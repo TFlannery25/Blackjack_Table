@@ -50,7 +50,6 @@ static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html>
 <script>
     function sendMove(type) {
         fetch('/action.cgi?move=' + type)
-        .then(() => updateState())
         .catch(err => console.error("Action error:", err));
     }
     function makeCard(value, suit) {
@@ -81,10 +80,10 @@ static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html>
             <div style="position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); font-size:1.4em;">${suitChar}</div>
         </div>`;
     }
-    function updateState() {
-        fetch('/state.json')
-        .then(r => r.json())
-        .then(data => {
+    function connectSSE() {
+        const evtSource = new EventSource('/events');
+        evtSource.onmessage = (e) => {
+            const data = JSON.parse(e.data);
             document.getElementById('chips').innerText = data.chips;
             document.getElementById('bet').innerText = data.bet;
             document.getElementById('msg').innerText = data.message;
@@ -96,11 +95,9 @@ static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html>
             document.getElementById('start-button').style.display = data.game_state === 'waiting' ? 'block' : 'none';
             document.getElementById('betting-buttons').style.display = data.game_state === 'betting' ? 'block' : 'none';
             document.getElementById('action-buttons').style.display = data.game_state === 'playing' ? 'block' : 'none';
-        })
-        .catch(() => console.log("Waiting for game data..."));
+        };
     }
-    setInterval(updateState, 500);
-    updateState();
+    connectSSE();
 </script>
 </body>
 </html>)HTML";
@@ -132,6 +129,35 @@ Player* find_player(ip4_addr_t ip) {
     }
     printf("Server full — connection rejected\n");
     return NULL;
+}
+
+void http_server_push_state(Player *player) {
+    if (!player || !player->sse_pcb) return;
+
+    char cards_buf[128] = "[";
+    for (int i = 0; i < player->card_count; i++) {
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "{\"v\":%d,\"s\":%d}",
+            player->cards[i].value, player->cards[i].suit);
+        strcat(cards_buf, tmp);
+        if (i < player->card_count - 1) strcat(cards_buf, ",");
+    }
+    strcat(cards_buf, "]");
+
+    char json[256];
+    snprintf(json, sizeof(json),
+        "{\"chips\":%d,\"bet\":%d,\"message\":\"%s\","
+        "\"player_cards\":%s,\"hand_value\":%d,\"game_state\":\"%s\"}",
+        player->chips, player->bet_amount, player->status_msg,
+        cards_buf, player->cards_value, player->game_state);
+
+    char event[320];
+    int len = snprintf(event, sizeof(event), "data: %s\n\n", json);
+
+    if (tcp_sndbuf(player->sse_pcb) < (u16_t)len) return;
+
+    err_t err = tcp_write(player->sse_pcb, event, len, TCP_WRITE_FLAG_COPY);
+    if (err == ERR_OK) tcp_output(player->sse_pcb);
 }
 
 static void process_action(const char *request, Player *player) {
@@ -177,7 +203,11 @@ static err_t http_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err
     http_conn_t *conn = (http_conn_t *)arg;
 
     if (!p) {
-        close_connection(pcb, conn);
+        if (conn) {
+            close_connection(pcb, conn);
+        } else {
+            tcp_close(pcb);
+        }
         return ERR_OK;
     }
 
@@ -201,50 +231,58 @@ static err_t http_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err
         ip4_addr_t client_ip = *ip_2_ip4(&pcb->remote_ip);
         Player *player = find_player(client_ip);
 
-        if (strstr(conn->request, "GET /state.json")) {
-            if (!player) {
-                const char *full = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                tcp_write(pcb, full, strlen(full), TCP_WRITE_FLAG_COPY);
-            } else {
-                char cards_buf[128] = "[";
-                for (int i = 0; i < player->card_count; i++) {
-                    char tmp[32];
-                    snprintf(tmp, sizeof(tmp), "{\"v\":%d,\"s\":%d}",
-                        player->cards[i].value, player->cards[i].suit);
-                    strcat(cards_buf, tmp);
-                    if (i < player->card_count - 1) strcat(cards_buf, ",");
-                }
-                strcat(cards_buf, "]");
-
-                char json[256];
-                snprintf(json, sizeof(json),
-                    "{\"chips\":%d,\"bet\":%d,\"message\":\"%s\",\"player_cards\":%s,\"hand_value\":%d,\"game_state\":\"%s\"}",
-                    player->chips, player->bet_amount, player->status_msg, cards_buf,
-                    player->cards_value, player->game_state);
-
-                snprintf(header, sizeof(header),
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-                    (int)strlen(json));
-
-                tcp_write(pcb, header, strlen(header), TCP_WRITE_FLAG_COPY);
-                tcp_write(pcb, json,   strlen(json),   TCP_WRITE_FLAG_COPY);
+        if (strstr(conn->request, "GET /events")) {
+            if (player) {
+                player->sse_pcb = pcb;
+                tcp_arg(pcb, player);
+                tcp_err(pcb, [](void *arg, err_t) {
+                    Player *p = (Player *)arg;
+                    if (p) p->sse_pcb = NULL;
+                });
+                tcp_recv(pcb, [](void *arg, struct tcp_pcb *tpcb, struct pbuf *buf, err_t) -> err_t {
+                    if (buf) { pbuf_free(buf); return ERR_OK; }
+                    Player *p = (Player *)arg;
+                    if (p) 
+                    {
+                        p->sse_pcb = NULL;
+                        p->active = false;       
+                        p->reset_hand();            
+                        p->bet_amount = 15;         
+                        strcpy(p->game_state, "waiting");  
+                    }
+                    tcp_close(tpcb);
+                    return ERR_OK;
+                });
             }
+            const char *sse_header =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: keep-alive\r\n\r\n";
+            tcp_write(pcb, sse_header, strlen(sse_header), TCP_WRITE_FLAG_COPY);
+            tcp_output(pcb);
+            free(conn);
+            if (player) http_server_push_state(player);
+            // tcp_arg already set to player above, don't null it
 
         } else if (strstr(conn->request, "GET /action.cgi")) {
             if (player) process_action(conn->request, player);
             const char *redirect = "HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             tcp_write(pcb, redirect, strlen(redirect), TCP_WRITE_FLAG_COPY);
+            tcp_output(pcb);
+            close_connection(pcb, conn);
 
         } else {
             snprintf(header, sizeof(header),
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nExpires: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n"
+                "Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n"
+                "Expires: 0\r\nConnection: close\r\n\r\n",
                 INDEX_HTML_LEN);
-            tcp_write(pcb, header,     strlen(header), TCP_WRITE_FLAG_COPY);
-            tcp_write(pcb, INDEX_HTML, INDEX_HTML_LEN, 0);
+            tcp_write(pcb, header,     strlen(header),     TCP_WRITE_FLAG_COPY);
+            tcp_write(pcb, INDEX_HTML, INDEX_HTML_LEN,     0);
+            tcp_output(pcb);
+            close_connection(pcb, conn);
         }
-
-        tcp_output(pcb);
-        close_connection(pcb, conn);
     }
 
     return ERR_OK;

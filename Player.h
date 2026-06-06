@@ -15,6 +15,7 @@ class Player {
 public:
     // Identity
     ip4_addr_t ip;
+    struct tcp_pcb *sse_pcb = nullptr;
     bool active = false;
 
     // Game state
