@@ -5,6 +5,7 @@
 #include "card_font.h"
 #include "card_font_small.h"
 #include "chips.h"
+#include "http_server.h"
 #include <string>
 
 
@@ -263,22 +264,21 @@ lv_obj_t* BlackjackApp::createCard(lv_obj_t *parent, int value, int suit, int x,
     lv_obj_set_style_text_font(top_val, &lv_font_montserrat_20, 0);
     lv_obj_set_pos(top_val, 4, 2);
 
-    // top-left suit (small, under the number)
+    // top-left suit 
     lv_obj_t *top_suit = lv_label_create(card);
     lv_label_set_text(top_suit, suit_symbol);
     lv_obj_set_style_text_color(top_suit, suit_color, 0);
     lv_obj_set_style_text_font(top_suit, &card_font_small, 0);
     lv_obj_set_pos(top_suit, 4, 23);
 
-    // center suit symbol (large)
+    // center suit symbol 
     lv_obj_t *center_suit = lv_label_create(card);
     lv_label_set_text(center_suit, suit_symbol);
     lv_obj_set_style_text_color(center_suit, suit_color, 0);
     lv_obj_set_style_text_font(center_suit, &card_font, 0);
     lv_obj_align(center_suit, LV_ALIGN_CENTER, 0, 0);
 
-    // bottom-right value (rotated 180 — LVGL doesn't rotate labels,
-    // so we just mirror the position manually)
+    // bottom-right value 
     lv_obj_t *bot_val = lv_label_create(card);
     lv_label_set_text(bot_val, val_str);
     lv_obj_set_style_text_color(bot_val, suit_color, 0);
@@ -296,7 +296,7 @@ lv_obj_t* BlackjackApp::createCard(lv_obj_t *parent, int value, int suit, int x,
 }
 
 void BlackjackApp::updateDealerCards(bool reveal) {
-    // first card — always visible
+    // first card 
     if (this->dealer_card_containers[0] == nullptr) {
         this->dealer_card_containers[0] = createCard(
             screen,
@@ -306,7 +306,7 @@ void BlackjackApp::updateDealerCards(bool reveal) {
         );
     }
 
-    // second card — show back or face depending on reveal
+    // second card, show back or face depending on reveal
     if (dealer.card_count >= 2) {
         if (!reveal) {
             // show card back for second card
@@ -325,7 +325,7 @@ void BlackjackApp::updateDealerCards(bool reveal) {
                 lv_obj_center(deck_img);
             }
         } else {
-            // reveal — delete the card back and show all cards face up
+            // delete the card back and show all cards face up
             if (this->hidden_container != nullptr) {
                 lv_obj_delete(this->hidden_container);
                 this->hidden_container = nullptr;
@@ -372,7 +372,10 @@ void BlackjackApp::updateGame() {
             for (int i = 0; i < MAX_PLAYERS; i++)
             {
                 if (!players[i].active) continue;
-                strcpy(players[i].status_msg, "Press START to begin!");
+                if (strcmp(players[i].status_msg, "Press START to begin!") != 0) {
+                    strcpy(players[i].status_msg, "Press START to begin!");
+                    http_server_push_state(&players[i]);
+                }
                 if (players[i].start_requested)
                 {
                     players[i].start_requested = false;
@@ -381,6 +384,7 @@ void BlackjackApp::updateGame() {
                         if (!players[j].active) continue;
                         players[j].start_requested = false;
                         strcpy(players[j].game_state, "betting");
+                        http_server_push_state(&players[j]);
                     }
                     state = betting;
                 }
@@ -399,16 +403,20 @@ void BlackjackApp::updateGame() {
                 if (!players[i].active) continue;
                 if (strcmp(players[i].game_state, "betting") == 0)
                 {
-                    strcpy(players[i].status_msg, "Place your bet!");
+                    if (strcmp(players[i].status_msg, "Place your bet!") != 0) {
+                        strcpy(players[i].status_msg, "Place your bet!");
+                        http_server_push_state(&players[i]);
+                    }
                 }
                 
-
+                // read bet increment buttons
                 if (players[i].bet_100_requested) 
                 {
                     players[i].bet_100_requested = false;
                     if(players[i].chips >= players[i].bet_amount + 100)
                     {
                         players[i].bet_amount += 100;
+                        http_server_push_state(&players[i]);
                     }
                 } 
                 else if (players[i].bet_10_requested) 
@@ -417,6 +425,7 @@ void BlackjackApp::updateGame() {
                     if(players[i].chips >= players[i].bet_amount + 10)
                     {
                         players[i].bet_amount += 10;
+                        http_server_push_state(&players[i]);
                     }
                 } 
                 else if (players[i].bet_1_requested) 
@@ -425,6 +434,7 @@ void BlackjackApp::updateGame() {
                     if(players[i].chips >= players[i].bet_amount + 1)
                     {
                         players[i].bet_amount += 1;
+                        http_server_push_state(&players[i]);
                     }
                 }
                 else if (players[i].bet_5_requested) 
@@ -433,22 +443,28 @@ void BlackjackApp::updateGame() {
                     if(players[i].chips >= players[i].bet_amount + 5)
                     {
                         players[i].bet_amount += 5;
+                        http_server_push_state(&players[i]);
                     }
                 }
 
+                //read other bet buttons
                 if (players[i].place_bet_requested) 
                 {
                     players[i].place_bet_requested = false;
                     strcpy(players[i].game_state, "dealing");
                     strcpy(players[i].status_msg, "Waiting for other players...");
                     players[i].place_bet(players[i].bet_amount);
+                    http_server_push_state(&players[i]);
                 }
                 else if (players[i].reset_bet_requested) 
                 {
                     players[i].bet_amount = 15;
                     players[i].reset_bet_requested = false;
+                    http_server_push_state(&players[i]);
                 }
             }
+
+            //check if every player is done betting
             int still_betting = 0;
             for (int i = 0; i < MAX_PLAYERS; i++) 
             {
@@ -492,6 +508,7 @@ void BlackjackApp::updateGame() {
                 players[i].draw_card(deck.deal_card());
                 strcpy(players[i].game_state, "standby1");
                 strcpy(players[i].status_msg, "Waiting for your turn...");
+                http_server_push_state(&players[i]);
             }
             lv_obj_invalidate(lv_screen_active());
             //lv_label_set_text(this->status_label, "Player 1's turn");
@@ -508,13 +525,17 @@ void BlackjackApp::updateGame() {
             if (current_player < MAX_PLAYERS)
             {
                 lv_label_set_text(this->status_label, ("Player " + std::to_string(current_player+1) + "'s turn").c_str());
-                strcpy(players[current_player].game_state, "playing");
-                strcpy(players[current_player].status_msg, "Your turn");
+                if (strcmp(players[current_player].game_state, "playing") != 0) {
+                    strcpy(players[current_player].game_state, "playing");
+                    strcpy(players[current_player].status_msg, "Your turn");
+                    http_server_push_state(&players[current_player]);
+                }
 
                 if (players[current_player].hit_requested)
                 {
                     players[current_player].draw_card(deck.deal_card());
                     players[current_player].hit_requested = false;
+                    http_server_push_state(&players[current_player]);
                 }
 
                 if (players[current_player].is_bust() || players[current_player].stand_requested)
@@ -522,6 +543,7 @@ void BlackjackApp::updateGame() {
                     players[current_player].stand_requested = false;
                     strcpy(players[current_player].game_state, "standby2");
                     strcpy(players[current_player].status_msg, players[current_player].is_bust() ? "You Busted!" : "You Stand");
+                    http_server_push_state(&players[current_player]);
                     current_player++; // move to next player next tick
                 }
             }
@@ -536,7 +558,6 @@ void BlackjackApp::updateGame() {
             }
             break;}
         case showing1:{
-            // Showing code
             sleep_ms(2000);
                 if (dealer.cards_value < 17)
                 {
@@ -586,6 +607,7 @@ void BlackjackApp::updateGame() {
                 {
                     strcpy(players[i].status_msg, "You Lose!");
                 }
+                http_server_push_state(&players[i]);
                 
             }
             sleep_ms(5000);
@@ -595,6 +617,7 @@ void BlackjackApp::updateGame() {
                 players[i].reset_hand();
                 players[i].bet_amount = 15;
                 strcpy(players[i].game_state, "waiting");
+                http_server_push_state(&players[i]);
             }
             dealer.reset_hand();
             clearDealerCards();
